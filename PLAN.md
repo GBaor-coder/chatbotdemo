@@ -148,6 +148,16 @@ Xác thực service-to-service: header `X-Internal-Api-Key` (hoặc JWT nội b�
 - `ILlmClient` — gọi 9Router (OpenAI-compatible).
 - `IGuardrail`, `IPromptBuilder`, `IStructuredQueryService`.
 - Domain tuyển sinh là một implementation cắm vào abstractions này; thêm hệ thống mới không đụng Python.
+- `INluService` — thuộc `.NET`, chuẩn hóa/intent/route/entity/standalone query. Python không biết NLU và không nhận endpoint mới.
+
+### 3.2b Cấu hình và hợp đồng NLU
+- Hợp đồng: `INluService.AnalyzeAsync(NluRequest, CancellationToken) -> NluResult`.
+- `NluRequest`: raw message, tối đa `history_turns` lượt gần nhất, cấu hình NLU của tenant, request ID.
+- `NluResult`: normalized text, standalone query, intent + confidence, route, entities, filter hints whitelist, source, degraded, timing.
+- Rule chạy đồng bộ; fallback LLM JSON qua HTTP OpenAI-compatible nhưng bằng policy riêng, timeout ngắn, retry tối đa 1 và circuit breaker riêng.
+- `NLU_ENABLED=false` bỏ qua NLU và giữ luồng chat cũ; `true` chạy sau lưu user message và trước structured/retrieval.
+- NLU không tạo hoặc thay đổi `tenant_id`; filter hints chỉ dùng khóa trong whitelist Python.
+- Đặt cấu hình tenant tại `tenants.config.nlu`; biến môi trường `NLU_ENABLED`, `NLU_RULE_MIN_CONF`, `NLU_REFUSE_MIN_CONF`, `NLU_LLM_TIMEOUT_MS`.
 
 ### 3.3 Hub `ChatHub` tại `/hubs/chat` (thay thế kênh SSE trước đó)
 Method server→client: `StreamChat(StreamChatRequest request)` → `IAsyncEnumerable<ChatEvent>`. Input `StreamChatRequest` chỉ có `sessionId?` và `message`; **không có `tenantId`/`userId`**.
@@ -156,10 +166,12 @@ Luồng xử lý (trong `IChatOrchestrator`, hub mỏng):
 1. Hub lấy `tenant_id`/`userId` từ `Context.User` (claims JWT), gọi orchestrator rồi yield `ChatEvent`.
 2. Xác thực và xác định phạm vi dữ liệu từ danh tính người dùng (`tenant_id`, `organization_ids`...). **Không tin `tenant_id` hay `userId` do client gửi.**
 3. Tạo hoặc kiểm tra quyền sở hữu session, lưu tin nhắn người dùng vào `chat_messages` (role=`user`) qua Dapper.
-4. Structured query trước (nếu câu hỏi là số liệu: điểm chuẩn, học phí, học bổng, lịch tuyển sinh), semantic `/api/v1/retrieval-search` bổ trợ.
-5. Guardrail: nếu không có chunk nào vượt `GUARDRAIL_MIN_SCORE` (mặc định 0.45) và không có kết quả structured, trả câu từ chối cố định, **không gọi LLM**. Retrieval được gọi với `RETRIEVAL_MIN_SCORE` (mặc định 0.3, lưới rộng để thu thập ứng viên); guardrail dùng `GUARDRAIL_MIN_SCORE` (mặc định 0.45, ngặt để quyết định từ chối). Hai ngưỡng này có ý nghĩa riêng và không được hard-code.
-6. Dựng prompt, gọi LLM stream qua 9Router, yield `ChatEvent` qua hub (`CancellationToken` khi client ngắt/hủy kết nối).
-7. Lưu tin nhắn assistant hoàn chỉnh + citations chỉ khi stream hoàn tất.
+4. Khi `NLU_ENABLED=true`, chạy NLU .NET sau khi lưu tin nhắn người dùng và trước truy vấn dữ liệu. NLU chuẩn hóa, viết lại câu độc lập theo lịch sử, phân loại intent/route và trích entity. Khi `NLU_ENABLED=false`, bỏ qua NLU và giữ nguyên luồng cũ.
+5. Structured query .NET trước (điểm chuẩn, học phí, học bổng, phương thức), semantic `/api/v1/retrieval/search` bổ trợ. `standalone_query` của NLU được dùng làm truy vấn Python và đầu vào structured; câu gốc được giữ để hiển thị/lưu.
+6. Route `greeting` hoặc `refuse` của NLU phát `token` + `citations` + `done`, lưu assistant như luồng hiện tại và không gọi retrieval/LLM sinh câu.
+7. Guardrail: nếu không có chunk nào vượt `GUARDRAIL_MIN_SCORE` (mặc định 0.45) và không có kết quả structured, trả câu từ chối cố định, **không gọi LLM**. Retrieval được gọi với `RETRIEVAL_MIN_SCORE` (mặc định 0.3, lưới rộng để thu thập ứng viên); guardrail dùng `GUARDRAIL_MIN_SCORE` (mặc định 0.45, ngặt để quyết định từ chối). Hai ngưỡng này có ý nghĩa riêng và không được hard-code.
+8. Dựng prompt, gọi LLM stream qua 9Router, yield `ChatEvent` qua hub (`CancellationToken` khi client ngắt/hủy kết nối).
+9. Lưu tin nhắn assistant hoàn chỉnh + citations chỉ khi stream hoàn tất.
 
 > Giới hạn 1 stream/session được thi đính trong bộ nhớ của một instance backend-dotnet (không dùng Redis backplane). Khi chạy nhiều instance backend-dotnet, giới hạn này chỉ đúng trong mỗi instance; cần backplane/khóa phân tán để thi đính toàn cục (xem mục Mở rộng sau).
 
@@ -256,7 +268,15 @@ Xác thực: JWT, `access_token` đọc từ query string chỉ cho `/hubs/chat`
 - Hình dạng sự kiện realtime: bên phát (.NET), bên đọc (hook React), bên tài liệu phải trùng nhau.
 - Mọi câu truy vấn Dapper chạy được trên schema thật (chạy thật, không đoán).
 - Cổng và hostname trong compose khớp với connection string.
+- Tên biến `NLU_*` khớp compose, `.env.example`, code và README; hình dạng `NluResult` khớp code và tài liệu.
 - Checkbox trong PLAN chỉ được tích khi có dòng bằng chứng tương ứng trong `docs/verification/`.
+
+### 5.9 Kiểm chứng NLU
+- L-NLU-1: ít nhất 40 câu vàng cho rule, intent/entity/route, tỷ lệ từ chối nhầm mục tiêu 0 và tỷ lệ xử lý bằng rule.
+- L-NLU-2: fallback LLM thật sau preflight; standalone query không làm recall@5 tệ hơn câu thô trên bộ vàng.
+- L-NLU-3: hồi quy L3-L6 với `NLU_ENABLED=true` và `false`, mỗi case chạy 3 lần.
+- L-NLU-4: injection không đổi tenant/filter; lỗi/chậm LLM NLU trả `degraded=true` và chat vẫn chạy; client ngắt stream không lưu assistant dở.
+- Ghi p50/p95 rule/LLM từ số đo thật; điều chỉnh `NLU_*` từ số đo, không đoán.
 
 ### 5.9 Vòng lặp tự sửa lỗi
 - Tái hiện, định vị (theo `X-Request-ID`), nguyên nhân gốc, sửa tối thiểu trong phạm vi R3, thêm kiểm tra hồi quy, chạy lại.
@@ -303,7 +323,10 @@ Xem `docs/api-contract-python.md` (sinh từ OpenAPI của FastAPI, không viế
 - [ ] `docker compose up --build` khởi động 4 service, mọi healthcheck pass.
 - [ ] `start-dev.bat` / `stop-dev.bat` chạy đúng trên Windows PowerShell/CMD.
 - [ ] Python không còn import `openai`; không gọi LLM, không dựng prompt, không stream realtime.
-- [ ] .NET không truy vấn bảng vector (`knowledge_chunks`); chỉ structured qua Dapper + semantic qua `/api/v1/retrieval-search`.
+- [ ] .NET không truy vấn bảng vector (`knowledge_chunks`); chỉ structured qua Dapper + semantic qua `/api/v1/retrieval/search`.
+- [x] NLU thuộc .NET, sau lưu user message và trước structured/retrieval; `NLU_ENABLED=false` hồi quy giống luồng cũ. Bằng chứng: `docs/verification/run-20261122-215835.md`, `docs/verification/nlu-run-20261122-220544.md`.
+- [x] Tỷ lệ từ chối nhầm câu trong phạm vi trên bộ vàng NLU bằng 0 và có bằng chứng trong `docs/verification/`. Bằng chứng: `backend-dotnet.Tests/NluServiceTests.cs`, `docs/verification/nlu-golden.jsonl`, `docs/verification/nlu-run-20261122-220544.md`.
+- [ ] Lỗi NLU không làm hỏng chat, `degraded=true` được ghi và Python filter chỉ dùng whitelist.
 - [ ] Mọi chỗ nhắc realtime dùng cùng định dạng `{"type":"token|citations|done|error"}` qua SignalR; không còn endpoint SSE.
 - [ ] `tenant_id` luôn do .NET xác định từ danh tính người dùng; Python bắt buộc áp filter `tenant_id`.
 - [ ] Không còn API key hay secret plaintext trong 3 file (`PLAN.md`, `architecture.md`, `README.md`).

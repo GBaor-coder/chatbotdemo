@@ -143,11 +143,11 @@ CREATE INDEX IF NOT EXISTS idx_tuition_scholarships_major ON tuition_scholarship
 -- ============================================================
 
 INSERT INTO tenants (id, name, code, status, config) VALUES
-('11111111-1111-1111-1111-111111111111', 'Trường Đại học Mẫu A', 'UNIV-A', 'active', '{"top_k": 5, "min_score": 0.3, "refusal_message": "Xin lỗi, hiện tại tôi chỉ hỗ trợ giải đáp các thông tin liên quan đến tuyển sinh của Nhà trường dựa trên dữ liệu chính thức. Bạn vui lòng đặt câu hỏi về ngành học, điểm chuẩn, học phí hoặc phương thức xét tuyển nhé!", "system_prompt_template": "Bạn là trợ lý tư vấn tuyển sinh."}') 
+('11111111-1111-1111-1111-111111111111', 'Trường Đại học Mẫu A', 'UNIV-A', 'active', '{"top_k": 5, "min_score": 0.3, "refusal_message": "Xin lỗi, hiện tại tôi chỉ hỗ trợ giải đáp các thông tin liên quan đến tuyển sinh của Nhà trường dựa trên dữ liệu chính thức. Bạn vui lòng đặt câu hỏi về ngành học, điểm chuẩn, học phí hoặc phương thức xét tuyển nhé!", "system_prompt_template": "Bạn là trợ lý tư vấn tuyển sinh.", "nlu": {"enabled": true, "history_turns": 4, "glossary": {"ĐH": "đại học", "CNTT": "công nghệ thông tin"}, "greeting_message": "Xin chào! Tôi có thể hỗ trợ tư vấn tuyển sinh của Nhà trường.", "refusal_message": "Xin lỗi, câu hỏi này nằm ngoài phạm vi tư vấn tuyển sinh của Nhà trường."}}')
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO tenants (id, name, code, status, config) VALUES
-('22222222-2222-2222-2222-222222222222', 'Trường Đại học Mẫu B', 'UNIV-B', 'active', '{"top_k": 5, "min_score": 0.3, "refusal_message": "Xin lỗi, hiện tại tôi chỉ hỗ trợ giải đáp các thông tin liên quan đến tuyển sinh của Nhà trường dựa trên dữ liệu chính thức. Bạn vui lòng đặt câu hỏi về ngành học, điểm chuẩn, học phí hoặc phương thức xét tuyển nhé!", "system_prompt_template": "Bạn là trợ lý tư vấn tuyển sinh."}') 
+('22222222-2222-2222-2222-222222222222', 'Trường Đại học Mẫu B', 'UNIV-B', 'active', '{"top_k": 5, "min_score": 0.3, "refusal_message": "Xin lỗi, hiện tại tôi chỉ hỗ trợ giải đáp các thông tin liên quan đến tuyển sinh của Nhà trường dựa trên dữ liệu chính thức. Bạn vui lòng đặt câu hỏi về ngành học, điểm chuẩn, học phí hoặc phương thức xét tuyển nhé!", "system_prompt_template": "Bạn là trợ lý tư vấn tuyển sinh.", "nlu": {"enabled": true, "history_turns": 4, "glossary": {"ĐH": "đại học", "CNTT": "công nghệ thông tin"}, "greeting_message": "Xin chào! Tôi có thể hỗ trợ tư vấn tuyển sinh của Nhà trường.", "refusal_message": "Xin lỗi, câu hỏi này nằm ngoài phạm vi tư vấn tuyển sinh của Nhà trường."}}')
 ON CONFLICT (code) DO NOTHING;
 
 -- ============================================================

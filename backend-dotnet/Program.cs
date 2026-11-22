@@ -99,6 +99,7 @@ builder.Services.AddScoped<ILlmClient, LlmClient>();
 builder.Services.AddScoped<IGuardrail, Guardrail>();
 builder.Services.AddScoped<IPromptBuilder, PromptBuilder>();
 builder.Services.AddScoped<IStructuredQueryService, AdmissionStructuredQueryService>();
+builder.Services.AddScoped<INluService, RuleNluService>();
 
 var app = builder.Build();
 
