@@ -27,6 +27,7 @@ Xem `architecture.md` (`.kilocode/rules/architecture.md`), `PLAN.md`, và `docs/
 
 ## Môi trường
 Sao chép `.env.example` thành `.env`, điền `LLM_API_KEY` (không commit secret vào repo).
+NLU thuộc .NET và mặc định tắt bằng `NLU_ENABLED=false`. Các biến `NLU_RULE_MIN_CONF`, `NLU_REFUSE_MIN_CONF`, `NLU_LLM_TIMEOUT_MS` là điểm khởi đầu; hiệu chỉnh sau bằng số đo thật. Tất cả câu hội thoại, structured/retrieval, guardrail, prompt và SignalR vẫn qua .NET; Python chỉ embedding/retrieval/ingestion.
 
 ## Kiểm chứng chạy thật
 Chạy `scripts/verify.ps1` (Windows) hoặc `scripts/verify.sh` để kiểm chứng L0–L6 trên stack thật, báo cáo bằng chứng vào `docs/verification/`.

@@ -82,6 +82,39 @@ public sealed class ChatService : IChatStore
             new { sid = sessionId });
         return rows.ToList();
     }
+
+    public async Task<List<ChatMessageDto>> GetRecentTurnsAsync(string sessionId, string tenantId, int count)
+    {
+        using var conn = _db.CreateConnection();
+        var rows = await conn.QueryAsync<ChatMessageDto>(
+            """
+            SELECT CAST(m.id AS text) AS Id,
+                   CAST(m.session_id AS text) AS SessionId,
+                   m.role,
+                   m.content,
+                   m.metadata AS Metadata,
+                   m.created_at AS CreatedAt
+            FROM chat_messages m
+            JOIN chat_sessions s ON s.id = m.session_id
+            WHERE m.session_id = @sid::uuid
+              AND s.tenant_id = @tid::uuid
+              AND s.deleted_at IS NULL
+              AND m.deleted_at IS NULL
+            ORDER BY m.created_at DESC
+            LIMIT @count
+            """,
+            new { sid = sessionId, tid = tenantId, count = Math.Clamp(count, 1, 20)});
+        return rows.Reverse().ToList();
+    }
+
+    public async Task<string> GetTenantNluConfigAsync(string tenantId)
+    {
+        using var conn = _db.CreateConnection();
+        var json = await conn.ExecuteScalarAsync<string>(
+            "SELECT COALESCE(config::text, '{}'::text) FROM tenants WHERE id = @tenantId::uuid",
+            new { tenantId });
+        return string.IsNullOrWhiteSpace(json) ? "{}" : json;
+    }
 }
 
 public sealed class ChatSessionDto
