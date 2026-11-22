@@ -15,6 +15,8 @@ public interface IRetrievalClient
 public interface ILlmClient
 {
     IAsyncEnumerable<string> StreamCompletionAsync(string prompt, CancellationToken ct);
+    Task<string?> CompleteJsonAsync(string prompt, CancellationToken ct)
+        => Task.FromResult<string?>(null);
 }
 
 public interface IGuardrail

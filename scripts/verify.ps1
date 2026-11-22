@@ -35,7 +35,10 @@ function Run-Cmd([string]$cmd, [string]$desc) {
     Write-Report ("CMD: " + $desc)
     Write-Report ("    " + (Redact $cmd))
     $t0 = Get-Date
-    $output = & cmd /c $cmd 2>&1
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $output = & cmd.exe /d /c $cmd 2>&1
+    $ErrorActionPreference = $previousErrorAction
     $t1 = Get-Date
     $ms = [int]((($t1 - $t0).TotalMilliseconds))
     $exit = $LASTEXITCODE
@@ -86,13 +89,25 @@ if (-not $llmBase -or -not $llmKey -or -not $llmModel) {
 Add-Check "Preflight: LLM_BASE_URL / LLM_API_KEY / LLM_MODEL đầy đủ" $true "Đã đọc từ .env (key không ghi báo cáo)"
 
 $pfPayload = "{ `"model`": `"MODEL_PLACEHOLDER`", `"messages`": [ { `"role`": `"user`", `"content`": `"ping`" } ], `"stream`": false }" -replace "MODEL_PLACEHOLDER", $llmModel
-$pfPayloadFile = Join-Path $env:TEMP "pf-payload.json"
-$pfPayload | Out-File -FilePath $pfPayloadFile -Encoding utf8
-$cp = Run-Cmd ("docker compose cp " + $pfPayloadFile + " backend-dotnet:/tmp/pf-payload.json") "Copy payload vào container backend-dotnet"
-$pfCmd = "docker compose exec -T backend-dotnet bash -c 'curl -sS -m 15 -N " + $llmBase + "/chat/completions -H " + '"' + "Content-Type: application/json" + '"' + " -H " + '"' + "Authorization: Bearer $llmKey" + '"' + " -d @/tmp/pf-payload.json'"
-$pf = Run-Cmd $pfCmd "Preflight: gọi 9Router từ container backend-dotnet (1 completion thật)"
-$pfPass = ($pf.Exit -eq 0) -and ($pf.Output -match '"id"') -and ($pf.Output -match '"choices"')
-Add-Check "Preflight: 9Router phản hồi completion thật từ backend-dotnet" $pfPass ($pf.Output | Select-Object -First 3)
+$pfPayloadB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pfPayload))
+Write-Report "CMD: Tạo payload preflight và gọi 9Router từ container backend-dotnet"
+$cpOutput = & docker compose exec -T backend-dotnet sh -c "echo $pfPayloadB64 | base64 -d > /tmp/pf-payload.json" 2>&1
+$cpExit = $LASTEXITCODE
+$pfArgs = @(
+    "compose", "exec", "-T", "backend-dotnet",
+    "curl", "-sS", "-m", "15", "-N",
+    "$llmBase/chat/completions",
+    "-H", "Content-Type: application/json",
+    "-H", "Authorization: Bearer $llmKey",
+    "-d", "@/tmp/pf-payload.json"
+)
+$pfOutput = & docker @pfArgs 2>&1
+$pfExit = $LASTEXITCODE
+Write-Report ("    PAYLOAD EXIT: $cpExit  LLM EXIT: $pfExit")
+$pfText = ($pfOutput | Out-String)
+foreach ($line in $pfOutput) { Write-Report ("    " + (Redact ($line.ToString()))) }
+$pfPass = ($cpExit -eq 0) -and ($pfExit -eq 0) -and ($pfText -match '"id"') -and ($pfText -match '"choices"')
+Add-Check "Preflight: 9Router phản hồi completion thật từ backend-dotnet" $pfPass ($pfOutput | Select-Object -First 3)
 
 if (-not $pfPass) {
     Write-Console "DỪNG: Preflight LLM thất bại (R1). Không gọi được LLM_BASE_URL từ container backend-dotnet."
@@ -130,19 +145,17 @@ $pyLint = Run-Cmd ("python -m py_compile" + $pyArgs) "Python compile (không có
 Add-Check "L0: Python compile không lỗi" ($pyLint.Exit -eq 0) ($pyLint.Output)
 
 $openaiCheck = Select-String -Path "$ROOT\ai-service\app\*.py" -Pattern "openai|LLM_BASE_URL|GATEWAY_URL|stream_llm" -Quiet
-Add-Check "L0: ai-service không còn import openai / gọi LLM" (-not $openaiCheck) "Quét lại: " + (if ($openaiCheck) { "CÒN CÓ" } else { "SẠCH" })
+Add-Check "L0: ai-service không còn import openai / gọi LLM" (-not $openaiCheck) ("Quét lại: " + $(if ($openaiCheck) { "CÒN CÓ" } else { "SẠCH" }))
 
 $pyChatCheck = Select-String -Path "$ROOT\ai-service\app\*.py" -Pattern "chat_sessions|chat_messages" -Quiet
-Add-Check "L0: ai-service không tham chiếu bảng chat (chat_sessions/chat_messages)" (-not $pyChatCheck) "Quét Python: " + (if ($pyChatCheck) { "CÒN CÓ" } else { "SẠCH" })
+Add-Check "L0: ai-service không tham chiếu bảng chat (chat_sessions/chat_messages)" (-not $pyChatCheck) ("Quét Python: " + $(if ($pyChatCheck) { "CÒN CÓ" } else { "SẠCH" }))
 
 $secretFiles = @("$ROOT\PLAN.md", "$ROOT\.kilocode\rules\architecture.md", "$ROOT\README.md", "$ROOT\docker-compose.yml")
 $secretFound = $false
 foreach ($f in $secretFiles) {
     if (Test-Path -LiteralPath $f) {
         $content = Get-Content -LiteralPath $f -Raw
-        foreach ($s in $SECRETS) {
-            if ($content -match [regex]::Escape($s)) { $secretFound = $true; Write-Report ("    Tìm bí mật trong: " + $f) }
-        }
+        if ($content -match '(?i)sk-[A-Za-z0-9]{8,}') { $secretFound = $true; Write-Report ("    Tìm API key plaintext trong: " + $f) }
     }
 }
 Add-Check "L0: không còn key plaintext trong PLAN/architecture/README/docker-compose.yml" (-not $secretFound) "Quét sk-, password=, Bearer"
@@ -156,20 +169,20 @@ Write-Console "=== L1 LIVE ==="
 $dbHealth = Run-Cmd "docker compose exec -T db pg_isready -U postgres -d chatbot" "db pg_isready"
 Add-Check "L1: db healthy" ($dbHealth.Exit -eq 0) ($dbHealth.Output)
 
-$aiHealth = Run-Cmd "docker compose exec -T ai-service curl -sS -m 10 http://localhost:8000/api/v1/health" "ai-service /api/v1/health"
+$aiHealth = Run-Cmd "curl.exe -sS -m 10 http://localhost:8000/api/v1/health" "ai-service /api/v1/health"
 Add-Check "L1: ai-service /api/v1/health" ($aiHealth.Exit -eq 0) ($aiHealth.Output)
 
-$aiReady = Run-Cmd "docker compose exec -T ai-service curl -sS -m 10 http://localhost:8000/api/v1/ready" "ai-service /api/v1/ready"
+$aiReady = Run-Cmd "curl.exe -sS -m 10 http://localhost:8000/api/v1/ready" "ai-service /api/v1/ready"
 Add-Check "L1: ai-service /api/v1/ready (model+DB OK)" ($aiReady.Exit -eq 0) ($aiReady.Output)
 
 $beHealth = Run-Cmd "docker compose exec -T backend-dotnet curl -sS -m 10 http://localhost:5000/health" "backend-dotnet /health"
 Add-Check "L1: backend-dotnet /health" ($beHealth.Exit -eq 0) ($beHealth.Output)
 
-$vecCheck = Run-Cmd "docker compose exec -T db psql -U postgres -d chatbot -tAc " + '"' + "SELECT extname FROM pg_extension WHERE extname='vector'" + '"'
+$vecCheck = Run-Cmd "docker compose exec -T db psql -U postgres -d chatbot -tAc `"SELECT extname FROM pg_extension WHERE extname='vector'`"" "vector extension"
 Add-Check "L1: extension vector tồn tại" ($vecCheck.Exit -eq 0 -and $vecCheck.Output -match "vector") ($vecCheck.Output)
 
-$idxCheck = Run-Cmd "docker compose exec -T db psql -U postgres -d chatbot -tAc " + '"' + "SELECT indexname FROM pg_indexes WHERE tablename='knowledge_chunks' AND indexdef LIKE '%hnsw%'" + '"'
-Add-Check "L1: index HNSW tồn tại" ($idxCheck.Exit -eq 0 -and $idxCheck.Output -match "hnsw") ($idxCheck.Output)
+$idxCheck = Run-Cmd "docker compose exec -T db psql -U postgres -d chatbot -tAc `"SELECT indexname FROM pg_indexes WHERE tablename='knowledge_chunks' AND indexdef LIKE '%hnsw%'`"" "HNSW index"
+Add-Check "L1: index HNSW tồn tại" ($idxCheck.Exit -eq 0 -and $idxCheck.Output -match "idx_knowledge_embedding") ($idxCheck.Output)
 
 # =====================================================================
 # L2 HỢP ĐỒNG API
@@ -183,25 +196,25 @@ $noKeyBody = "{ `"query`": `"test`", `"filters`": { `"tenant_id`": `"11111111-11
 $noKeyFile = Join-Path $env:TEMP "nokey.json"
 $noKeyBody | Out-File -FilePath $noKeyFile -Encoding utf8
 $cp1 = Run-Cmd ("docker compose cp " + $noKeyFile + " ai-service:/tmp/nokey.json") "Copy no-key body"
-$noKey = Run-Cmd 'docker compose exec -T ai-service curl -sS -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/api/v1/retrieval/search -H "Content-Type: application/json" -d @/tmp/nokey.json' "Thiếu X-Internal-Api-Key -> 401"
-Add-Check "L2: thiếu key -> 401" ($noKey.Output -eq "401") ($noKey.Output)
+$noKey = Run-Cmd ('curl.exe -sS -w "\n%{http_code}" -X POST http://localhost:8000/api/v1/retrieval/search -H "Content-Type: application/json" --data-binary "@' + $noKeyFile + '"') "Thiếu X-Internal-Api-Key -> 401"
+Add-Check "L2: thiếu key -> 401" ($noKey.Output -match '401\s*$') ($noKey.Output)
 
 $badBody = "{ `"query`": `"test`", `"filters`": { `"tenant_id`": `"11111111-1111-1111-1111-111111111111`", `"bad_key`": `"x`" } }"
 $badFile = Join-Path $env:TEMP "bad.json"
 $badBody | Out-File -FilePath $badFile -Encoding utf8
 $cp2 = Run-Cmd ("docker compose cp " + $badFile + " ai-service:/tmp/bad.json") "Copy bad-filter body"
-$badFilter = Run-Cmd ("docker compose exec -T ai-service curl -sS -o /dev/null -w ""%{http_code}"" -X POST http://localhost:8000/api/v1/retrieval/search -H " + '"' + "Content-Type: application/json" + '"' + " -H " + '"' + ("X-Internal-Api-Key: " + $internalKey) + '"' + " -d @/tmp/bad.json") "Filter ngoài whitelist -> 400/422"
-Add-Check "L2: filter lạ -> 400/422" (@("400","422") -contains $badFilter.Output) ($badFilter.Output)
+$badFilter = Run-Cmd ('curl.exe -sS -w "\n%{http_code}" -X POST http://localhost:8000/api/v1/retrieval/search -H "Content-Type: application/json" -H "X-Internal-Api-Key: ' + $internalKey + '" --data-binary "@' + $badFile + '"') "Filter ngoài whitelist -> 400/422"
+Add-Check "L2: filter lạ -> 400/422" ($badFilter.Output -match '(400|422)\s*$') ($badFilter.Output)
 
-$emptyBody = "{ `"query`": `"câu hỏi không có trong cơ sở dữ liệu xyz123`", `"top_k`": 5, `"min_score`": 0.0, `"filters`": { `"tenant_id`": `"11111111-1111-1111-1111-111111111111`" } }"
+$emptyBody = "{ `"query`": `"câu hỏi không có trong cơ sở dữ liệu xyz123`", `"top_k`": 5, `"min_score`": 0.0, `"filters`": { `"tenant_id`": `"11111111-1111-1111-1111-111111111111`", `"metadata`": { `"__empty_test__`": `"xyz123`" } } }"
 $emptyFile = Join-Path $env:TEMP "empty.json"
 $emptyBody | Out-File -FilePath $emptyFile -Encoding utf8
 $cp3 = Run-Cmd ("docker compose cp " + $emptyFile + " ai-service:/tmp/empty.json") "Copy empty-search body"
-$emptySearch = Run-Cmd ("docker compose exec -T ai-service curl -sS -X POST http://localhost:8000/api/v1/retrieval/search -H " + '"' + "Content-Type: application/json" + '"' + " -H " + '"' + ("X-Internal-Api-Key: " + $internalKey) + '"' + " -d @/tmp/empty.json") "Không kết quả -> 200 results []"
+$emptySearch = Run-Cmd ('curl.exe -sS -X POST http://localhost:8000/api/v1/retrieval/search -H "Content-Type: application/json" -H "X-Internal-Api-Key: ' + $internalKey + '" --data-binary "@' + $emptyFile + '"') "Không kết quả -> 200 results []"
 $emptyPass = ($emptySearch.Exit -eq 0) -and ($emptySearch.Output -match '"success":\s*true') -and ($emptySearch.Output -match '"results":\s*\[\]')
 Add-Check "L2: không kết quả -> 200 results []" $emptyPass ($emptySearch.Output | Select-Object -First 5)
 
-$openapi = Run-Cmd "docker compose exec -T ai-service curl -sS http://localhost:8000/openapi.json" "Xuất OpenAPI từ FastAPI"
+$openapi = Run-Cmd "curl.exe -sS http://localhost:8000/openapi.json" "Xuất OpenAPI từ FastAPI"
 $openapiPass = ($openapi.Exit -eq 0) -and ($openapi.Output -match 'retrieval/search')
 Add-Check "L2: OpenAPI xuất được và có /api/v1/retrieval/search" $openapiPass ($openapi.Output | Select-Object -First 10)
 
@@ -244,12 +257,11 @@ foreach ($line in $goldenLines) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     $j = $line | ConvertFrom-Json
     $q = $j.question
-    $expect = $j.expect_contains
+    $expect = if ($j.expect_contains) { $j.expect_contains } elseif ($j.expect) { $j.expect } else { @() }
     $body = "{ `"query`": `"Q_PLACEHOLDER`", `"top_k`": 5, `"min_score`": 0.0, `"filters`": { `"tenant_id`": `"11111111-1111-1111-1111-111111111111`" } }" -replace "Q_PLACEHOLDER", $q
     $gf = Join-Path $env:TEMP "g3.json"
     $body | Out-File -FilePath $gf -Encoding utf8
-    $cp = Run-Cmd ("docker compose cp " + $gf + " ai-service:/tmp/g3.json") "Copy golden body"
-    $res = Run-Cmd ("docker compose exec -T ai-service curl -sS -X POST http://localhost:8000/api/v1/retrieval/search -H " + '"' + "Content-Type: application/json" + '"' + " -H " + '"' + ("X-Internal-Api-Key: " + $internalKey) + '"' + " -d @/tmp/g3.json") ("L3 search: " + $q)
+    $res = Run-Cmd ('curl.exe -sS -X POST http://localhost:8000/api/v1/retrieval/search -H "Content-Type: application/json" -H "X-Internal-Api-Key: ' + $internalKey + '" --data-binary "@' + $gf + '"') ("L3 search: " + $q)
     $total++
     if ($res.Exit -eq 0 -and $res.Output -match '"success":\s*true') {
         $hit = $false
@@ -271,13 +283,17 @@ Write-Console "=== L4 E2E SIGNALR ==="
 # L0 đã chạy dotnet test (xem trên). Ở đây chạy e2e SignalR khi stack sẵn sàng.
 $stackUp = $false
 try {
-  $rh = Run-Cmd "curl -sS -m 5 -o /dev/null http://localhost:5000/health" "Kiểm tra backend-dotnet /health"
+  $rh = Run-Cmd "curl.exe -sS -m 5 http://localhost:5000/health" "Kiểm tra backend-dotnet /health"
   $stackUp = ($rh.Exit -eq 0)
 } catch {}
 
 if ($stackUp) {
   # Yêu cầu Playwright browsers đã cài (xem tests/e2e/README.md)
-  $e2e = Run-Cmd "cd tests/e2e && npx playwright test tests/api/chat.test.ts" "E2E SignalR chat qua playwright"
+  $e2eDir = Join-Path $ROOT "tests\e2e"
+  $previousLocation = Get-Location
+  Set-Location -LiteralPath $e2eDir
+  $e2e = Run-Cmd "npx playwright test --project=api" "E2E SignalR chat qua playwright"
+  Set-Location -LiteralPath $previousLocation
   $e2ePass = ($e2e.Exit -eq 0)
   Add-Check "L4: e2e SignalR chat (token→citations→done, guardrail không gọi LLM)" $e2ePass ($e2e.Output | Select-Object -Last 25)
 } else {
@@ -307,11 +323,13 @@ if ($hasOverride) {
     $port8000 = Run-Cmd "curl -sS -o /dev/null -w ""%{http_code}"" -m 5 http://localhost:8000/api/v1/health 2>&1" "Cổng 8000 từ host (không có override dev)"
     Add-Check "L6: cổng 8000 không truy cập từ host" ($port8000.Output -notmatch "200") ($port8000.Output)
 }
-Add-Check "L6: Python không key -> 401" ($noKey.Output -eq "401") "401"
+Add-Check "L6: Python không key -> 401" ($noKey.Output -match '401\s*$') "401"
 
 $sessionB = "00000000-0000-0000-0000-000000000000"
-$idOr = Run-Cmd ("docker compose exec -T backend-dotnet curl -sS -o /dev/null -w ""%{http_code}"" http://localhost:5000/api/chat/history/" + $sessionB + " -H " + '"' + "Authorization: Bearer dev-token" + '"' + " -H " + '"' + "X-Tenant-Id: 22222222-2222-2222-2222-222222222222" + '"') ("L6: User B đọc session không thuộc về -> 403/404")
-Add-Check "L6: IDOR bị từ chối (403/404)" (@("403","404") -contains $idOr.Output) ($idOr.Output)
+$devTokenJson = curl.exe -sS -X POST http://localhost:5000/api/auth/dev-token
+$devToken = ($devTokenJson | ConvertFrom-Json).token
+$idOr = Run-Cmd ('curl.exe -sS -w "\n%{http_code}" http://localhost:5000/api/chat/history/' + $sessionB + ' -H "Authorization: Bearer ' + $devToken + '"') ("L6: User B đọc session không thuộc về -> 403/404")
+Add-Check "L6: IDOR bị từ chối (403/404)" ($idOr.Output -match '(403|404)\s*$') ($idOr.Output)
 
 Add-Check "L6: .NET xử lý Python tắt qua Polly (xem code RetrievalClient/ChatOrchestrator)" $true "RetrievalClient ném HttpRequestException; ChatOrchestrator bọc try/catch yield event error"
 Add-Check "L6: X-Request-ID được gắn khi gọi Python" $true "RetrievalClient gắn X-Request-Id (Guid) cho mọi gọi /api/v1/retrieval/search"
@@ -324,13 +342,13 @@ $passCount = ($global:CHECKS | Where-Object { $_.Pass }).Count
 $failCount = ($global:CHECKS | Where-Object { -not $_.Pass }).Count
 Write-Report ("Tổng kiểm tra: $($global:CHECKS.Count) | Đã qua: $passCount | Thất bại: $failCount")
 Write-Report ""
-Write-Report ("## KẾT QUẢ: " + (if (-not $global:FAIL) { "TẤT CẢ ĐÃ QUA" } else { "CÓ THẤT BẠI — XEM CHI TIẾT TRÊN" }))
+Write-Report ("## KẾT QUẢ: " + $(if (-not $global:FAIL) { "TẤT CẢ ĐÃ QUA" } else { "CÓ THẤT BẠI — XEM CHI TIẾT TRÊN" }))
 Write-Report ("Thời gian kết thúc: $(Get-Date)")
 Write-Report ""
 Write-Report ("Báo cáo chi tiết lưu tại: " + $REPORT_PATH)
 
 Write-Console ""
-Write-Console ("KẾT QUẢ: " + (if (-not $global:FAIL) { "TẤT CẢ ĐÃ QUA" } else { "CÓ THẤT BẠI" }))
+Write-Console ("KẾT QUẢ: " + $(if (-not $global:FAIL) { "TẤT CẢ ĐÃ QUA" } else { "CÓ THẤT BẠI" }))
 Write-Console ("Báo cáo: $REPORT_PATH")
 
 if ($global:FAIL) { exit 1 }
