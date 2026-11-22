@@ -5,7 +5,7 @@
 - **Main Backend (Gateway & Orchestration):** ASP.NET Core .NET 10 Web API. BẮT BUỘC dùng **Dapper** + `Npgsql` cho tất cả truy vấn PostgreSQL (KHÔNG Entity Framework Core). Sở hữu xác thực, phân quyền, tenant scope, session & history, structured query, guardrail, dựng prompt, gọi LLM qua 9Router, stream realtime qua SignalR (Hub `ChatHub` tại `/hubs/chat`).
 - **AI & RAG Service (Python FastAPI):** Chỉ làm dữ liệu RAG: embedding, ingestion, retrieval. BẮT BUỘC chạy `BAAI/bge-m3` (1024 chiều) cục bộ qua `sentence-transformers` hoặc `FlagEmbedding`. **Không gọi LLM, không dựng prompt, không quyết định guardrail, không stream realtime.**
 - **Database:** PostgreSQL 16 với extension `pgvector` (`vector(1024)`).
-- **LLM Gateway (9Router):** Kết nối bằng OpenAI-compatible SDK (`openai` package) từ **.NET** với:
+- **LLM Gateway (9Router):** .NET kết nối bằng HTTP OpenAI-compatible, không dùng package `openai` của Python, với:
   - `base_url`: `http://host.docker.internal:20128/v1` (chạy trong Docker) hoặc `http://localhost:20128/v1` (local)
   - `api_key`: `${LLM_API_KEY}` đọc từ `.env` (không lưu plaintext trong repo)
   - `model`: `chatbotai` (Primary/Fallback được cấu hình trên 9Router)
@@ -15,15 +15,17 @@
 1. React 19 kết nối SignalR Hub `/hubs/chat`, gọi method server `StreamChat({ sessionId?, message })`.
 2. .NET xác thực người dùng từ JWT (access_token đọc từ query string chỉ cho `/hubs/chat` qua `JwtBearerEvents.OnMessageReceived`), xác định `tenant_id`/`userId` từ claims; **không tin `tenant_id`/`userId` do client gửi.**
 3. .NET tạo/kiểm tra quyền sở hữu session, lưu tin nhắn user vào `chat_messages` qua Dapper.
-4. Nếu câu hỏi là số liệu (điểm chuẩn, học phí, v.v.): .NET truy vấn structured qua Dapper + Npgsql trên bảng domain.
-5. .NET gọi `POST http://ai-service:8000/api/v1/retrieval/search` với `tenant_id` + filters, nhận top-k chunks kèm score và metadata.
-6. .NET guardrail: nếu không có chunk vượt `min_score` và không có kết quả structured → trả câu từ chối cố định (cấu hình theo tenant), **không gọi LLM.**
-7. .NET dựng prompt từ context + kết quả structured.
-8. .NET gọi LLM qua 9Router (OpenAI-compatible SDK), stream tokens.
-9. .NET yield `ChatEvent` qua Hub theo chuẩn `{"type":"token|citations|done|error"}`, có `CancellationToken` khi client ngắt kết nối.
-10. Python nhiệm embed câu hỏi, truy vấn pgvector cosine `<=>`, áp filter, trả kết quả; Python **không** gọi LLM.
-11. Khi stream xong, .NET lưu assistant message + citations vào PostgreSQL qua Dapper.
-12. React render stream và citations.
+4. Khi `NLU_ENABLED=true`, .NET chạy NLU sau khi lưu tin nhắn user: chuẩn hóa, viết lại câu độc lập theo lịch sử, phân loại intent/route, trích entity và tạo filter hints. Khi `NLU_ENABLED=false`, .NET giữ nguyên luồng chat trước đó.
+5. Nếu câu hỏi là số liệu (điểm chuẩn, học phí, v.v.): .NET truy vấn structured qua Dapper + Npgsql trên bảng domain.
+6. .NET gọi `POST http://ai-service:8000/api/v1/retrieval/search` bằng `standalone_query` của NLU (hoặc câu gốc khi NLU tắt), với `tenant_id` + filters whitelist, nhận top-k chunks kèm score và metadata.
+7. Route `greeting`/`refuse` của NLU phát `token|citations|done` và kết thúc, không gọi retrieval/LLM sinh câu.
+8. Với route chat bình thường, .NET guardrail: nếu không có chunk vượt `GUARDRAIL_MIN_SCORE` và không có kết quả structured → trả câu từ chối cố định (cấu hình theo tenant), **không gọi LLM.**
+9. .NET dựng prompt từ context + kết quả structured.
+10. .NET gọi LLM qua 9Router (HTTP OpenAI-compatible), stream tokens.
+11. .NET yield `ChatEvent` qua Hub theo chuẩn `{"type":"token|citations|done|error"}`, có `CancellationToken` khi client ngắt kết nối.
+12. Python nhiệm embed câu hỏi, truy vấn pgvector cosine `<=>`, áp filter whitelist, trả kết quả; Python **không biết NLU, không gọi LLM, không nhận thêm endpoint NLU.**
+13. Khi stream xong, .NET lưu assistant message + citations vào PostgreSQL qua Dapper.
+14. React render stream và citations.
 
 ## 3. Strict Guardrails (Domain: Vietnam University Admissions)
 - Bot chỉ được trả lời về tuyển sinh dựa trên context đã truy xuất.
@@ -41,6 +43,7 @@
 | Xác thực, phân quyền, tenant scope, session & history | .NET | .NET tự truy vấn bảng vector (`knowledge_chunks`) |
 | Structured query (điểm chuẩn, học phí, học bổng, phương thức) qua Dapper+Npgsql | .NET | Frontend gọi Python; frontend kết nối DB |
 | Guardrail, dựng prompt, gọi LLM qua 9Router, stream realtime qua SignalR | .NET | Tin `tenant_id`/`userId` gửi từ client |
+| NLU: chuẩn hóa, intent/route/entity, standalone query, fallback LLM JSON | .NET | Python biết NLU, thêm endpoint NLU, hoặc NLU sinh/thay đổi `tenant_id` |
 
 - **API key:** `${LLM_API_KEY}` đọc từ `.env`, không ghi plaintext vào repo. Key cũ đã lộ trong lịch sử repo → **cần thu hồi ngay.**
 
